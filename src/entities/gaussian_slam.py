@@ -74,6 +74,7 @@ class GaussianSLAM(object):
 
         self.logger = Logger(self.output_path, config["use_wandb"])
         self.mapper = Mapper(config["mapping"], self.dataset, self.logger)
+        self.use_droid_depth = bool(config["mapping"].get("use_droid_depth", False))
         self.tracker = Tracker(config["tracking"], self.dataset, self.logger)
         self.ba = BA(config, self.dataset, self.logger)
 
@@ -146,11 +147,6 @@ class GaussianSLAM(object):
         Keyframes whose pose has been dropped by the factor graph are removed from the
         mapper, and their gaussians are pruned so no gaussian is left anchored to a dead pose.
         """
-        crop = self.mapper.mapping_crop
-        intrinsics = self.mapper.get_mapping_intrinsics()
-        height = self.dataset.height - 2 * crop
-        width = self.dataset.width - 2 * crop
-
         # Partition keyframes into those still present in the depth video and those whose
         # pose was dropped by the factor graph; the latter get pruned.
         kept_keyframes = []
@@ -181,6 +177,9 @@ class GaussianSLAM(object):
             # Update the stored keyframe pose.
             w2c = torch.linalg.inv(new_c2w).cpu().numpy()
             keyframe["w2c"] = torch.from_numpy(w2c).to('cuda')
+            intrinsics = keyframe.get("intrinsics", self.mapper.get_mapping_intrinsics())
+            height = int(keyframe["render_settings"].image_height)
+            width = int(keyframe["render_settings"].image_width)
             keyframe["render_settings"] = get_render_settings(width, height, intrinsics, w2c)
 
     @torch.no_grad()
@@ -224,6 +223,64 @@ class GaussianSLAM(object):
             gaussian_model._xyz.data, gaussian_model._rotation.data,
             gaussian_model._camera_id, frame_id, delta)
 
+    @torch.no_grad()
+    def _droid_world_points_for_pixels(self, kf_idx: int, pixel_ids: torch.Tensor):
+        h, w = self.video.ht, self.video.wd
+        pixel_ids = pixel_ids.to(device="cuda", dtype=torch.long)
+        valid = (pixel_ids >= 0) & (pixel_ids < h * w)
+        safe_ids = pixel_ids.clamp(0, h * w - 1)
+        rows = torch.div(safe_ids, w, rounding_mode="floor")
+        cols = safe_ids % w
+        disp = torch.nn.functional.interpolate(
+            self.video.disps[kf_idx][None, None], size=(h, w),
+            mode="bilinear", align_corners=False)[0, 0]
+        sampled_disp = disp[rows, cols]
+        valid &= sampled_disp > 1e-6
+        depth = sampled_disp.clamp_min(1e-6).reciprocal()
+        intr = self.video.intrinsics[kf_idx] * 8.0
+        x = (cols.to(depth.dtype) - intr[2]) * depth / intr[0]
+        y = (rows.to(depth.dtype) - intr[3]) * depth / intr[1]
+        cam_xyz = torch.stack((x, y, depth), dim=-1)
+        c2w = self.video.get_pose(kf_idx, "cuda")
+        xyz_world = cam_xyz @ c2w[:3, :3].T + c2w[:3, 3]
+        return valid, xyz_world, depth, c2w
+
+    @torch.no_grad()
+    def _update_active_gaussian_depths(self, gaussian_model: GaussianModel) -> None:
+        """Refresh source-anchored Gaussian centers from the latest DROID depth.
+
+        New Gaussian points keep their DROID source pixel.  Whenever DROID BA
+        changes disparity/pose, re-unproject that pixel and move the Gaussian
+        along its source camera ray, following Splat-SLAM's mapping-point
+        update behavior.  Densified/mesh points without source pixels are left
+        to the Gaussian optimizer.
+        """
+        if gaussian_model.get_size() == 0 or not hasattr(gaussian_model, "_pixel_id"):
+            return
+        pixel_ids = gaussian_model._pixel_id
+        camera_ids = gaussian_model._camera_id
+        anchored = (pixel_ids >= 0) & (camera_ids >= 0)
+        if not anchored.any():
+            return
+        for frame_id_t in torch.unique(camera_ids[anchored]):
+            frame_id = int(frame_id_t.item())
+            kf_idx = self._frame_id_to_kf_idx(frame_id)
+            if kf_idx is None or kf_idx >= self.video.counter.value:
+                continue
+            mask = anchored & (camera_ids == frame_id)
+            pids = pixel_ids[mask]
+            valid, xyz_world, new_depth, c2w = self._droid_world_points_for_pixels(kf_idx, pids)
+            if not valid.any():
+                continue
+            target_ids = torch.where(mask)[0][valid]
+            xyz_world = xyz_world[valid]
+            new_depth = new_depth[valid]
+            old_world = gaussian_model._xyz.data[target_ids]
+            old_cam = (old_world - c2w[:3, 3]) @ c2w[:3, :3]
+            ratio = (new_depth / old_cam[:, 2].clamp_min(1e-4)).clamp(0.25, 4.0)
+            gaussian_model._xyz.data[target_ids] = xyz_world
+            gaussian_model._scaling.data[target_ids] += torch.log(ratio).unsqueeze(-1)
+
     @staticmethod
     def _is_tracking_only(gaussian_model: GaussianModel) -> bool:
         """ Returns True when the gaussian model's optimizer is in camera-tracking mode (only
@@ -265,7 +322,8 @@ class GaussianSLAM(object):
         if n_pruned == 0:
             return 0
         for key in ("xyz", "features_dc", "features_rest", "scaling", "rotation",
-                    "opacity", "camera_id", "max_radii2D", "xyz_gradient_accum", "denom"):
+                    "opacity", "camera_id", "pixel_id", "max_radii2D",
+                    "xyz_gradient_accum", "denom"):
             if key in gaussian_params and gaussian_params[key] is not None:
                 gaussian_params[key] = gaussian_params[key][keep]
         return n_pruned
@@ -351,6 +409,27 @@ class GaussianSLAM(object):
                     gaussian_params["xyz"], gaussian_params["rotation"],
                     camera_id, frame_id, delta)
                 keyframe_poses[frame_id] = new_c2w
+
+            pixel_id = gaussian_params.get("pixel_id")
+            if pixel_id is not None and camera_id.numel():
+                anchored = (pixel_id >= 0) & (camera_id >= 0)
+                for frame_id_t in torch.unique(camera_id[anchored]):
+                    frame_id = int(frame_id_t.item())
+                    kf_idx = self._frame_id_to_kf_idx(frame_id)
+                    if kf_idx is None or kf_idx >= self.video.counter.value:
+                        continue
+                    mask = anchored & (camera_id == frame_id)
+                    valid, xyz_world, new_depth, c2w = self._droid_world_points_for_pixels(
+                        kf_idx, pixel_id[mask])
+                    if valid.any():
+                        target_ids = torch.where(mask)[0][valid.cpu()]
+                        xyz = xyz_world[valid]
+                        new_depth = new_depth[valid]
+                        old_world = gaussian_params["xyz"][target_ids].to("cuda")
+                        old_cam = (old_world - c2w[:3, 3]) @ c2w[:3, :3]
+                        ratio = (new_depth / old_cam[:, 2].clamp_min(1e-4)).clamp(0.25, 4.0)
+                        gaussian_params["xyz"][target_ids] = xyz.cpu()
+                        gaussian_params["scaling"][target_ids] += torch.log(ratio).unsqueeze(-1).cpu()
 
             if gone_frame_ids:
                 self._prune_gaussian_params_by_frame_ids(gaussian_params, gone_frame_ids)
@@ -519,6 +598,8 @@ class GaussianSLAM(object):
                         # run online global BA every {self.ba_freq} keyframes
                         print(f"Online BA at {curr_kf_idx}th keyframe, frame index: {tstamp}")
                         self.online_ba.dense_ba(2)
+                        if not self.only_tracking and self.use_droid_depth:
+                            self._update_active_gaussian_depths(gaussian_model)
                         prev_ba_idx = curr_kf_idx
 
             prev_kf_idx = curr_kf_idx
@@ -526,6 +607,8 @@ class GaussianSLAM(object):
             # Sync the DROID-optimized poses into the mapper's keyframes.
             if is_new_kf:
                 self._sync_mapper_poses(gaussian_model)
+                if not self.only_tracking and self.use_droid_depth:
+                    self._update_active_gaussian_depths(gaussian_model)
 
             torch.cuda.empty_cache()
             #self.estimated_c2ws[frame_id] = np2torch(estimated_c2w)
@@ -542,7 +625,27 @@ class GaussianSLAM(object):
                 gaussian_model.training_setup(self.opt)
                 estimate_c2w = torch2np(self.video.get_pose(kf_idx, 'cpu'))
                 new_submap = gaussian_model.get_size() == 0
-                opt_dict = self.mapper.map(frame_id, estimate_c2w, gaussian_model, new_submap)
+                # Use the latest BA-optimized DROID inverse depth for mapping.
+                # Sensor depth remains an input/metric prior to DROID tracking.
+                droid_disparity = droid_image = droid_intrinsics = None
+                if self.use_droid_depth:
+                    droid_disparity = self.video.disps[kf_idx].detach().clone()
+                    droid_image = self.video.images[kf_idx].detach().cpu().numpy()
+                    droid_intrinsics = torch.eye(3, dtype=torch.float32)
+                    intr = self.video.intrinsics[kf_idx].detach().cpu().numpy() * 8.0
+                    droid_intrinsics[0, 0] = float(intr[0])
+                    droid_intrinsics[1, 1] = float(intr[1])
+                    droid_intrinsics[0, 2] = float(intr[2])
+                    droid_intrinsics[1, 2] = float(intr[3])
+                opt_dict = self.mapper.map(
+                    frame_id, estimate_c2w, gaussian_model, new_submap,
+                    droid_disparity=droid_disparity,
+                    droid_image=droid_image,
+                    droid_intrinsics=(
+                        droid_intrinsics.numpy()
+                        if droid_intrinsics is not None else None
+                    ),
+                )
 
                 # Keyframes info update
                 self.keyframes_info[frame_id] = {

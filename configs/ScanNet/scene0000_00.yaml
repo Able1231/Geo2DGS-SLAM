@@ -1,5 +1,5 @@
 inherit_from: configs/ScanNet/scannet.yaml
 data:
-  input_path: /home/ubuntu/data01/xth/Gaussian-SLAM-main/data/scannet_data/scans/scene0000_00/
+  input_path: /data/xth/dataset/scannet/scene0000_00/scene0000_00/
   output_path: output/ScanNet/scene0000
   scene_name: scene0000_00

@@ -1,5 +1,11 @@
 project_name: "Gaussian_SLAM_tumrgbd"
 dataset_name: "tum_rgbd"
+global_init_mode: hybrid
+mesh_binding_voxel_size: 0.04
+mesh_binding_exclusion_radius: 0.015
+global_densify_until_iter: 16000
+global_densify_max_ratio: 100.0
+global_densify: True
 checkpoint_path: null
 use_wandb: False
 device: cuda
@@ -7,11 +13,12 @@ frame_limit: -1 # for debugging, set to -1 to disable
 seed: 0
 image_size : [384,512]
 mapping:
+  use_droid_depth: false
   new_submap_every_kf: 10
   mapping_crop: 50
   new_submap_every: 50
   map_every: 1
-  iterations: 200
+  iterations: 100
   new_submap_iterations: 1000
   new_submap_points_num: 100000 
   new_submap_gradient_points_num: 50000 
@@ -20,6 +27,8 @@ mapping:
   current_view_opt_iterations: 0.4 # What portion of iterations to spend on the current view
   alpha_thre: 0.6
   pruning_thre: 0.5
+  normal_loss_weight: 0.05
+  normal_alpha_threshold: 0.5
   submap_using_motion_heuristic: True
 tracking:
   pretrained: ./pretrained/droid.pth

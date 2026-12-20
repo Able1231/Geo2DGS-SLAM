@@ -158,6 +158,25 @@ def isotropic_loss(scaling: torch.Tensor) -> torch.Tensor:
     return isotropic_diff.mean()
 
 
+def normal_consistency_loss(render_normal: torch.Tensor,
+                            target_normal: torch.Tensor,
+                            valid_mask: torch.Tensor) -> torch.Tensor:
+    """Cosine normal loss over valid, sufficiently covered pixels.
+
+    Both inputs are channel first ``[3,H,W]`` maps.  Normalizing here is
+    essential because the surfel rasterizer accumulates normals with alpha and
+    therefore returns non unit vectors at coverage boundaries.
+    """
+    render_normal = F.normalize(render_normal, dim=0, eps=1e-6)
+    target_normal = F.normalize(target_normal, dim=0, eps=1e-6)
+    valid_mask = valid_mask.bool() & torch.isfinite(render_normal).all(dim=0) \
+        & torch.isfinite(target_normal).all(dim=0)
+    if not torch.any(valid_mask):
+        return render_normal.new_zeros(())
+    cosine = (render_normal * target_normal).sum(dim=0).clamp(-1.0, 1.0)
+    return (1.0 - cosine[valid_mask]).mean()
+
+
 class ScaleRegularizationMetricsModuleMixin:
     def __init__(self):
         self.scale_reg_from = 0

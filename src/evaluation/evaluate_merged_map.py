@@ -1,7 +1,6 @@
 """ This module is responsible for merging submaps. """
 from argparse import ArgumentParser
 
-import faiss
 import numpy as np
 import open3d as o3d
 import torch
@@ -10,7 +9,10 @@ from tqdm import tqdm
 from torchvision.utils import save_image
 from src.entities.arguments import OptimizationParams
 from src.entities.gaussian_model import GaussianModel,BasicPointCloud
-from src.entities.losses import isotropic_loss, l1_loss, ssim, ScaleRegularizationMetricsModuleMixin, TVLoss, get_depth_ranking_loss, get_loss_mapping_rgbd
+from src.entities.losses import (isotropic_loss, l1_loss, ssim,
+                                 ScaleRegularizationMetricsModuleMixin, TVLoss,
+                                 get_depth_ranking_loss, get_loss_mapping_rgbd,
+                                 normal_consistency_loss)
 from src.utils.utils import (batch_search_faiss, get_render_settings, render_gaussian_model,
                              np2ptcloud,  torch2np, depth_to_normal)
 #from src.utils.refine_utils import render
@@ -21,10 +23,11 @@ from pathlib import Path
 import imageio
 from src.entities.gaussian_model import build_scaling_rotation
 import random
+import faiss
 
 class RenderFrames(Dataset):
     """A dataset class for loading keyframes along with their estimated camera poses and render settings."""
-    def __init__(self, video_traj, video_timestamps, dataset, render_poses: np.ndarray, height: int, width: int, fx: float, fy: float, intrinsics=None, crop: int = 0):
+    def __init__(self, video_traj, video_timestamps, dataset, render_poses: np.ndarray, height: int, width: int, fx: float, fy: float, intrinsics=None, crop: int = 0, droid_disps=None, droid_images=None):
         self.dataset = dataset
         print(len(self.dataset))
         self.render_poses = render_poses
@@ -34,6 +37,8 @@ class RenderFrames(Dataset):
         self.fy = fy
         self.crop = crop
         self.intrinsics = intrinsics if intrinsics is not None else dataset.intrinsics
+        self.droid_disps = droid_disps
+        self.droid_images = droid_images
         self.device = "cuda"
         self.stride = 1
 
@@ -49,11 +54,25 @@ class RenderFrames(Dataset):
         traj_idx = random.choice(self.valid_indices)
         idx = int(self.video_timestamps[traj_idx])
   
-        color_np = self.dataset[idx][1]
-        depth_np = self.dataset[idx][2]
-        if self.crop > 0:
-            color_np = color_np[self.crop:-self.crop, self.crop:-self.crop]
-            depth_np = depth_np[self.crop:-self.crop, self.crop:-self.crop]
+        if self.droid_disps is not None and self.droid_images is not None:
+            color_np = self.droid_images[traj_idx]
+            if color_np.ndim == 3 and color_np.shape[0] == 3:
+                color_np = np.moveaxis(color_np, 0, -1)
+            disp = torch.as_tensor(self.droid_disps[traj_idx], dtype=torch.float32,
+                                   device=self.device)[None, None]
+            disp = torch.nn.functional.interpolate(
+                disp, size=(self.height, self.width), mode="bilinear",
+                align_corners=False)[0, 0]
+            depth_np = torch.where(
+                disp > 1e-6, disp.clamp_min(1e-6).reciprocal(),
+                torch.zeros_like(disp),
+            ).cpu().numpy()
+        else:
+            color_np = self.dataset[idx][1]
+            depth_np = self.dataset[idx][2]
+            if self.crop > 0:
+                color_np = color_np[self.crop:-self.crop, self.crop:-self.crop]
+                depth_np = depth_np[self.crop:-self.crop, self.crop:-self.crop]
 
         color = (torch.from_numpy(color_np) / 255.0).float().to(self.device)
         depth = torch.from_numpy(depth_np).float().to(self.device)
@@ -134,13 +153,19 @@ def refined_merge_submaps(submaps_paths: list, opt_args):
 
     for submap_path in tqdm(submaps_paths):
         submap = torch.load(submap_path)
+        # Keep the complete parameter dictionary in scope.  The previous code
+        # indexed ``submap["gaussian_params"]`` for each tensor but then used
+        # an undefined ``gaussian_params`` variable for the optional source
+        # metadata, which made every refined global-map evaluation fail before
+        # the first submap was merged.
+        gaussian_params = submap["gaussian_params"]
 
-        xyz = submap["gaussian_params"]["xyz"].to(device)
-        rotations = submap["gaussian_params"]["rotation"].to(device)
-        features_dc = submap["gaussian_params"]["features_dc"].to(device)
-        features_rest = submap["gaussian_params"]["features_rest"].to(device)
-        opacity = submap["gaussian_params"]["opacity"].to(device)
-        scaling = submap["gaussian_params"]["scaling"].to(device)
+        xyz = gaussian_params["xyz"].to(device)
+        rotations = gaussian_params["rotation"].to(device)
+        features_dc = gaussian_params["features_dc"].to(device)
+        features_rest = gaussian_params["features_rest"].to(device)
+        opacity = gaussian_params["opacity"].to(device)
+        scaling = gaussian_params["scaling"].to(device)
 
         merged_map.densification_postfix(
             xyz,
@@ -148,11 +173,18 @@ def refined_merge_submaps(submaps_paths: list, opt_args):
             features_rest,
             opacity,
             scaling,
-            rotations)
+            rotations,
+            gaussian_params.get("camera_id"),
+            gaussian_params.get("pixel_id"))
 
     return merged_map
     
-def refine_global_map(pt_cloud, submaps_paths, training_frames: list, max_iterations: int, output_dir, len_frames=None, o3d_intrinsic=None) -> GaussianModel:
+def refine_global_map(pt_cloud, submaps_paths, training_frames: list, max_iterations: int,
+                      output_dir, len_frames=None, o3d_intrinsic=None,
+                      init_mode="mesh", mesh_binding_voxel_size=0.04,
+                      mesh_binding_exclusion_radius=0.015,
+                      densify_until_iter=None, densify_max_ratio=1.15,
+                      enable_densify=False) -> GaussianModel:
     """Refines a global map based on the merged point cloud and training keyframes frames.
     Args:
         pt_cloud (o3d.geometry.PointCloud): The merged point cloud used for refinement.
@@ -163,25 +195,51 @@ def refine_global_map(pt_cloud, submaps_paths, training_frames: list, max_iterat
     """
     opt_params = OptimizationParams(ArgumentParser(description="Training script parameters"))
 
-    #gaussian_model = refined_merge_submaps(submaps_paths, opt_params)
     gaussian_model = GaussianModel(0)
     gaussian_model.active_sh_degree = 0
     if pt_cloud is None:
-         output_mesh = output_dir / "mesh" / "test_mesh.ply"
-         output_mesh = o3d.io.read_triangle_mesh(str(output_mesh))
-         pcd = o3d.geometry.PointCloud()
-         pcd.points = output_mesh.vertices
-         pcd.colors = output_mesh.vertex_colors
-         pcd = pcd.voxel_down_sample(voxel_size=0.02)
-         pcd = BasicPointCloud(points=np.asarray(pcd.points),
-                             colors=np.asarray(pcd.colors))
-         gaussian_model.create_from_pcd(pcd, 1.0)
-         gaussian_model.training_setup(opt_params)
+         if init_mode == "submaps":
+             gaussian_model = refined_merge_submaps(submaps_paths, opt_params)
+             print(f"Initialized global map from {gaussian_model.get_size()} mapped submap Gaussians")
+         elif init_mode == "hybrid":
+             gaussian_model = refined_merge_submaps(submaps_paths, opt_params)
+             submap_count = gaussian_model.get_size()
+             print(f"Hybrid initialization starts with {submap_count} submap Gaussians")
+             output_mesh = o3d.io.read_triangle_mesh(str(output_dir / "mesh" / "test_mesh.ply"))
+             mesh_cloud = o3d.geometry.PointCloud()
+             mesh_cloud.points = output_mesh.vertices
+             mesh_cloud.colors = output_mesh.vertex_colors
+             mesh_cloud = mesh_cloud.voxel_down_sample(
+                 voxel_size=float(mesh_binding_voxel_size))
+             mesh_xyz = np.asarray(mesh_cloud.points)
+             mesh_rgb = np.asarray(mesh_cloud.colors)
+             if mesh_xyz.size:
+                 # Mesh binding points are intentionally unioned with the
+                 # mapped submap Gaussians. Keep both representations; do not
+                 # remove points merely because they are spatially close.
+                 mesh_pcd = np2ptcloud(mesh_xyz, mesh_rgb)
+                 if len(mesh_pcd.points):
+                     gaussian_model.add_points(
+                         mesh_pcd, global_scale_init=False,
+                         camera_id=None,
+                         pixel_ids=None,
+                     )
+                 print(f"Added {len(mesh_pcd.points)} mesh-binding Gaussians by direct union")
+         elif init_mode == "mesh":
+             output_mesh = output_dir / "mesh" / "test_mesh.ply"
+             output_mesh = o3d.io.read_triangle_mesh(str(output_mesh))
+             pcd = o3d.geometry.PointCloud()
+             pcd.points = output_mesh.vertices
+             pcd.colors = output_mesh.vertex_colors
+             pcd = pcd.voxel_down_sample(voxel_size=0.02)
+             pcd = BasicPointCloud(points=np.asarray(pcd.points),
+                                 colors=np.asarray(pcd.colors))
+             gaussian_model.create_from_pcd(pcd, 1.0)
+             gaussian_model.training_setup(opt_params)
          
     else:
          gaussian_model.training_setup(opt_params)
          gaussian_model.add_points(pt_cloud)
-
     # Scene extent used by the densification clone/split thresholds (percent_dense * extent).
     with torch.no_grad():
         xyz = gaussian_model.get_xyz().detach()
@@ -193,6 +251,15 @@ def refine_global_map(pt_cloud, submaps_paths, training_frames: list, max_iterat
         scene_extent = max(scene_extent, 1.0)
 
     iteration = 0
+    # Conservative global densification: allow topology changes only during
+    # the initial fifth of refinement (capped at 5k steps), then optimize the
+    # fixed point set for the remaining iterations.
+    densify_from = int(getattr(opt_params, "global_densify_from_iter", 500))
+    densify_until = int(
+        densify_until_iter if densify_until_iter is not None
+        else min(5000, max_iterations // 5))
+    initial_point_count = gaussian_model.get_size()
+    max_densified_points = int(initial_point_count * float(densify_max_ratio))
     Metrics = ScaleRegularizationMetricsModuleMixin()
     for iteration in tqdm(range(max_iterations), desc="Refinement"):
         training_frame = next(training_frames)
@@ -200,14 +267,15 @@ def refine_global_map(pt_cloud, submaps_paths, training_frames: list, max_iterat
             continue   
         #xyz_lr = gaussian_model.update_learning_rate(iteration)
 
-        #if iteration > 0 and iteration % 1000 == 0:
-        #     gaussian_model.oneupSHdegree()
+        if iteration > 0 and iteration % 1000 == 0:
+             gaussian_model.oneupSHdegree()
         idx, gt_color, gt_depth, render_settings, w2c= (
             training_frame["frame_id"],
             training_frame["color"].squeeze(0),
             training_frame["depth"].squeeze(0),
             training_frame["render_settings"],
             training_frame["w2c"].squeeze(0))
+        frame_id = int(idx.item()) if torch.is_tensor(idx) else int(idx)
 
             
         render_dict = render_gaussian_model(gaussian_model, render_settings)
@@ -235,27 +303,28 @@ def refine_global_map(pt_cloud, submaps_paths, training_frames: list, max_iterat
         rendered_color, rendered_depth = (render_dict["color"].permute(1, 2, 0), render_dict["depth"])
      
         render_alpha = render_dict["alpha"]
-        render_normal1 = render_dict['normal']
-
-        #render_normal1 = (render_normal1.permute(1, 2, 0) @ (w2c[:3, :3].T)).permute(2, 0, 1)
-        render_normal = depth_to_normal(rendered_depth, torch.linalg.inv(w2c), render_settings.image_width.item(), render_settings.image_height.item(), render_settings.tanfovx.item(),          render_settings.tanfovy.item())
-        render_normal = render_normal.permute(2,0,1)
-        # remember to multiply with accum_alpha since render_normal is unnormalized.
-        render_normal = render_normal * (render_alpha).detach()
+        c2w = torch.linalg.inv(w2c)
+        render_normal1 = torch.einsum(
+            "ij,jhw->ihw", c2w[:3, :3], render_dict['normal']
+        )
+        render_normal = depth_to_normal(
+            rendered_depth, c2w, int(render_settings.image_width),
+            int(render_settings.image_height), float(render_settings.tanfovx),
+            float(render_settings.tanfovy)
+        ).permute(2, 0, 1)
 
         #surf_normal = depth_to_normal(gt_depth.unsqueeze(0), torch.linalg.inv(w2c), render_settings.image_width.item(), render_settings.image_height.item(), render_settings.tanfovx.item(),          render_settings.tanfovy.item())
         #surf_normal = surf_normal.permute(2,0,1)
         # remember to multiply with accum_alpha since render_normal is unnormalized.
         #surf_normal = surf_normal * (render_alpha).detach()
 
-        lambda_normal = 0.005 
-
-        normal_error = (1 - (render_normal * render_normal1).sum(dim=0))[None]
-      
-        normal_mask = render_normal.norm(dim=0) < 0.2  # 计算范数，使其形状为 [H, W]
-        normal_error[:, normal_mask] = 0  # 这里 normal_error 是 [1, H, W]，匹配成功
-
-        normal_loss = lambda_normal * (normal_error).mean()
+        valid_normal = (
+            (gt_depth > 0.01) & (rendered_depth.squeeze(0) > 0.01)
+            & (render_alpha.squeeze(0) > 0.5)
+        )
+        normal_loss = 0.05 * normal_consistency_loss(
+            render_normal1, render_normal, valid_normal
+        )
 
         reg_loss = isotropic_loss(gaussian_model.get_scaling())
         depth_mask = (gt_depth > 0)
@@ -267,7 +336,7 @@ def refine_global_map(pt_cloud, submaps_paths, training_frames: list, max_iterat
 
         #dsmooth_loss = TVLoss(rendered_depth, gt_depth.unsqueeze(0))
         #rank_loss = get_depth_ranking_loss(rendered_depth, gt_depth)
-        total_loss = get_loss_mapping_rgbd(rendered_color.permute(2, 0, 1), rendered_depth, gt_color.permute(2, 0, 1), gt_depth) + color_loss + depth_loss + normal_loss
+        total_loss = get_loss_mapping_rgbd(rendered_color.permute(2, 0, 1), rendered_depth, gt_color.permute(2, 0, 1), gt_depth) + 0.2 * depth_loss + color_loss + normal_loss
 
         total_loss.backward()
 
@@ -284,9 +353,11 @@ def refine_global_map(pt_cloud, submaps_paths, training_frames: list, max_iterat
                 gaussian_model.add_densification_stats(
                     viewspace_point_tensor, visibility_filter)
 
-            if (iteration < opt_params.densify_until_iter
-                    and iteration > opt_params.densify_from_iter
-                    and iteration % 500 == 0):
+            if (enable_densify
+                    and iteration >= densify_from
+                    and iteration < densify_until
+                    and iteration % 500 == 0
+                    and gaussian_model.get_size() < max_densified_points):
                 gaussian_model.densify_and_prune(
                     opt_params.densify_grad_threshold,
                     min_opacity=0.1,
@@ -318,6 +389,7 @@ def refine_global_map(pt_cloud, submaps_paths, training_frames: list, max_iterat
                 render_dict = render_gaussian_model(gaussian_model, render_settings)
                 rendered_color, rendered_depth = (
                     render_dict["color"].permute(1, 2, 0), render_dict["depth"])
+                frame_id = int(training_frame["frame_id"].item()) if torch.is_tensor(training_frame["frame_id"]) else int(training_frame["frame_id"])
                 rendered_color = torch.clamp(rendered_color, min=0.0, max=1.0)
 
                 rendered_color = (

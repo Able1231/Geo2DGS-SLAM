@@ -27,7 +27,8 @@ from src.evaluation.evaluate_trajectory import evaluate_trajectory
 from src.utils.io_utils import load_config, save_dict_to_json
 from src.utils.mapper_utils import calc_psnr
 from src.utils.utils import (get_render_settings, np2torch,
-                             render_gaussian_model, setup_seed, torch2np, calculate_normalmap_from_depthmap)
+                             render_gaussian_model, setup_seed, torch2np,
+                             calculate_normalmap_from_depthmap)
 import os
 import random
 #from src.utils.refine_utils import get_render_settings_3d,render_gaussian_model_3d
@@ -55,6 +56,7 @@ class Evaluator(object):
         self.dataset = get_dataset(self.config["dataset_name"])({**self.config["data"], **self.config["cam"]})
         self.scene_name = self.config["data"]["scene_name"]
         self.dataset_name = self.config["dataset_name"]
+        self.use_droid_depth = bool(self.config.get("mapping", {}).get("use_droid_depth", False))
         self.gt_poses = np.array(self.dataset.poses)
         self.fx, self.fy = self.dataset.intrinsics[0, 0], self.dataset.intrinsics[1, 1]
         self.cx, self.cy = self.dataset.intrinsics[0,
@@ -86,6 +88,22 @@ class Evaluator(object):
         offline_video = dict(np.load(f"{save_dir}/video.npz"))
         self.video_traj = offline_video['poses']              # (n_kf, 4, 4) c2w
         self.video_timestamps = offline_video['timestamps']   # (n_kf,) frame ids
+        self.droid_disps = offline_video.get("droid_disps")
+        self.droid_images = offline_video.get("droid_images")
+        self.droid_intrinsics = offline_video.get("droid_intrinsics")
+        self.droid_index_by_frame = {
+            int(ts): i for i, ts in enumerate(self.video_timestamps)
+        }
+        self.mapping_width, self.mapping_height = self.width, self.height
+        if self.use_droid_depth and self.droid_disps is not None and self.droid_images is not None:
+            self.mapping_height = int(self.droid_images.shape[-2])
+            self.mapping_width = int(self.droid_images.shape[-1])
+            if self.droid_intrinsics is not None:
+                fx, fy, cx, cy = self.droid_intrinsics[0]
+                self.mapping_intrinsics = np.array(
+                    [[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]],
+                    dtype=np.float32,
+                )
 
         # frame_id -> c2w lookup, plus per-keyframe estimated/GT trajectories for eval
         self.video_pose_by_frame = {}
@@ -97,6 +115,27 @@ class Evaluator(object):
             gt_poses.append(self.gt_poses[ts])
         self.video_est_poses = np.stack(est_poses)   # (n_kf, 4, 4)
         self.video_gt_poses = np.stack(gt_poses)     # (n_kf, 4, 4)
+
+    def _get_mapping_rgb_depth(self, frame_id):
+        """Return aligned DROID RGB/depth when present, sensor RGB-D otherwise."""
+        droid_idx = self.droid_index_by_frame.get(int(frame_id))
+        if (self.use_droid_depth and droid_idx is not None and self.droid_images is not None
+                and self.droid_disps is not None):
+            color = self.droid_images[droid_idx]
+            if color.ndim == 3 and color.shape[0] == 3:
+                color = np.moveaxis(color, 0, -1)
+            disp = torch.as_tensor(self.droid_disps[droid_idx], dtype=torch.float32,
+                                   device=self.device)[None, None]
+            disp = torch.nn.functional.interpolate(
+                disp, size=(self.mapping_height, self.mapping_width),
+                mode="bilinear", align_corners=False)[0, 0]
+            depth = torch.where(
+                disp > 1e-6, disp.clamp_min(1e-6).reciprocal(),
+                torch.zeros_like(disp),
+            ).cpu().numpy()
+            return color, depth
+        _, color, depth, _ = self.dataset[int(frame_id)]
+        return self._crop_gt(color, depth)
 
     def _crop_gt(self, gt_color, gt_depth):
         """ Crop ``mapping_crop`` pixels from every side of the GT color/depth so they
@@ -145,15 +184,16 @@ class Evaluator(object):
 
             for keyframe_id in submap["submap_keyframes"]:
 
-                _, gt_color, gt_depth, _ = self.dataset[keyframe_id]
-                gt_color, gt_depth = self._crop_gt(gt_color, gt_depth)
+                gt_color, gt_depth = self._get_mapping_rgb_depth(keyframe_id)
                 gt_color = color_transform(gt_color).to(self.device)
                 gt_depth = np2torch(gt_depth).to(self.device)
 
                 estimate_c2w = self._get_pose_by_frame(keyframe_id, submap)
                 estimate_w2c = np.linalg.inv(estimate_c2w)
                 render_dict = render_gaussian_model(
-                    gaussian_model, get_render_settings(self.width, self.height, self.mapping_intrinsics, estimate_w2c))
+                    gaussian_model, get_render_settings(
+                        self.mapping_width, self.mapping_height,
+                        self.mapping_intrinsics, estimate_w2c))
                 rendered_color, rendered_depth = render_dict["color"].detach(
                 ), render_dict["depth"][0].detach()
                 rendered_color = torch.clamp(rendered_color, min=0.0, max=1.0)
@@ -211,7 +251,11 @@ class Evaluator(object):
         opt_settings = OptimizationParams(ArgumentParser(
             description="Training script parameters"))
         intrinsic = o3d.camera.PinholeCameraIntrinsic(
-            self.width, self.height, self.fx, self.fy, self.cx, self.cy)
+            self.mapping_width, self.mapping_height,
+            float(self.mapping_intrinsics[0, 0]),
+            float(self.mapping_intrinsics[1, 1]),
+            float(self.mapping_intrinsics[0, 2]),
+            float(self.mapping_intrinsics[1, 2]))
         scale = 1
         volume = o3d.pipelines.integration.ScalableTSDFVolume(
             voxel_length=5.0 * scale / 512.0,
@@ -230,7 +274,9 @@ class Evaluator(object):
                 estimate_c2w = self._get_pose_by_frame(keyframe_id, submap)
                 estimate_w2c = np.linalg.inv(estimate_c2w)
                 render_dict = render_gaussian_model(
-                    gaussian_model, get_render_settings(self.width, self.height, self.mapping_intrinsics, estimate_w2c))
+                    gaussian_model, get_render_settings(
+                        self.mapping_width, self.mapping_height,
+                        self.mapping_intrinsics, estimate_w2c))
                 rendered_color, rendered_depth = render_dict["color"].detach(
                 ), render_dict["depth"][0].detach()
                 rendered_color = torch.clamp(rendered_color, min=0.0, max=1.0)
@@ -262,16 +308,34 @@ class Evaluator(object):
         """ Merges the map, evaluates it over training and novel views """
         print("Running global map evaluation...")
 
-        training_frames = RenderFrames(self.video_traj, self.video_timestamps, self.dataset, self.video_est_poses, self.height, self.width, self.fx, self.fy, intrinsics=self.mapping_intrinsics, crop=self.mapping_crop)
+        training_frames = RenderFrames(
+            self.video_traj, self.video_timestamps, self.dataset,
+            self.video_est_poses, self.mapping_height, self.mapping_width,
+            self.fx, self.fy, intrinsics=self.mapping_intrinsics,
+            crop=self.mapping_crop,
+            droid_disps=self.droid_disps if self.use_droid_depth else None,
+            droid_images=self.droid_images if self.use_droid_depth else None)
         training_frames = DataLoader(training_frames, batch_size=1, shuffle=True)
         len_frames = len(training_frames)
         training_frames = cycle(training_frames)
         merged_cloud = None
 
         intrinsic = o3d.camera.PinholeCameraIntrinsic(
-            self.width, self.height, self.fx, self.fy, self.cx, self.cy)
-        refined_merged_gaussian_model = refine_global_map(merged_cloud, self.submaps_paths, training_frames, 26000, self.checkpoint_path, len_frames=len_frames,
-                                                          o3d_intrinsic=intrinsic)
+            self.mapping_width, self.mapping_height,
+            float(self.mapping_intrinsics[0, 0]),
+            float(self.mapping_intrinsics[1, 1]),
+            float(self.mapping_intrinsics[0, 2]),
+            float(self.mapping_intrinsics[1, 2]))
+        refine_iters = int(self.config.get("global_refine_iters", 26000))
+        print(f"Global Gaussian refinement iterations: {refine_iters}")
+        refined_merged_gaussian_model = refine_global_map(merged_cloud, self.submaps_paths, training_frames, refine_iters, self.checkpoint_path, len_frames=len_frames,
+                                                          o3d_intrinsic=intrinsic,
+                                                          init_mode=self.config.get("global_init_mode", "hybrid"),
+                                                          mesh_binding_voxel_size=self.config.get("mesh_binding_voxel_size", 0.04),
+                                                          mesh_binding_exclusion_radius=self.config.get("mesh_binding_exclusion_radius", 0.015),
+                                                          densify_until_iter=self.config.get("global_densify_until_iter"),
+                                                          densify_max_ratio=self.config.get("global_densify_max_ratio", 1.15),
+                                                          enable_densify=self.config.get("global_densify", False))
         ply_path = self.checkpoint_path / f"{self.config['data']['scene_name']}_global_map.ply"
         refined_merged_gaussian_model.save_ply(ply_path)
         print(f"Refined global map saved to {ply_path}")
@@ -326,7 +390,13 @@ class Evaluator(object):
 
         eval_config["data"]["use_train_split"] = False
 
-        test_frames = RenderFrames(self.video_traj, self.video_timestamps, self.dataset, self.video_est_poses, self.height, self.width, self.fx, self.fy, intrinsics=self.mapping_intrinsics, crop=self.mapping_crop)
+        test_frames = RenderFrames(
+            self.video_traj, self.video_timestamps, self.dataset,
+            self.video_est_poses, self.mapping_height, self.mapping_width,
+            self.fx, self.fy, intrinsics=self.mapping_intrinsics,
+            crop=self.mapping_crop,
+            droid_disps=self.droid_disps if self.use_droid_depth else None,
+            droid_images=self.droid_images if self.use_droid_depth else None)
         #test_frames = RenderFrames(self.dataset, self.gt_poses, self.height, self.width, self.fx, self.fy)
         test_frames = DataLoader(test_frames, batch_size=1, shuffle=True)
         len_frames = len(test_frames)
@@ -437,16 +507,16 @@ class Evaluator(object):
 
             for keyframe_id in submap["submap_keyframes"]:
 
-                _, gt_color, gt_depth, _ = self.dataset[keyframe_id]
-                gt_color, gt_depth = self._crop_gt(gt_color, gt_depth)
+                gt_color, gt_depth = self._get_mapping_rgb_depth(keyframe_id)
                 gt_color = color_transform(gt_color).to(self.device)
                 gt_depth = np2torch(gt_depth).to(self.device)
 
                 estimate_c2w = self._get_pose_by_frame(keyframe_id, submap)
                 estimate_w2c = np.linalg.inv(estimate_c2w)
-                render_dict = render_gaussian_model(
-                    gaussian_model,
-                    get_render_settings(self.width, self.height, self.mapping_intrinsics, estimate_w2c))
+                render_settings = get_render_settings(
+                    self.mapping_width, self.mapping_height,
+                    self.mapping_intrinsics, estimate_w2c)
+                render_dict = render_gaussian_model(gaussian_model, render_settings)
                 rendered_color, rendered_depth = render_dict["color"].detach(), render_dict["depth"][0].detach()
                 rendered_color = torch.clamp(rendered_color, min=0.0, max=1.0)
 
@@ -506,8 +576,7 @@ class Evaluator(object):
         for i in range(len(self.video_timestamps)):
             keyframe_id = int(self.video_timestamps[i])
    
-            _, gt_color, gt_depth, _ = self.dataset[keyframe_id]
-            gt_color, gt_depth = self._crop_gt(gt_color, gt_depth)
+            gt_color, gt_depth = self._get_mapping_rgb_depth(keyframe_id)
             gt_color = color_transform(gt_color).to(self.device)
             gt_depth = np2torch(gt_depth).to(self.device)
 
@@ -515,7 +584,8 @@ class Evaluator(object):
             estimate_w2c = np.linalg.inv(estimate_c2w)
             render_dict = render_gaussian_model(
                 gaussian_model,
-                get_render_settings(self.width, self.height, self.mapping_intrinsics, estimate_w2c))
+                get_render_settings(self.mapping_width, self.mapping_height,
+                                    self.mapping_intrinsics, estimate_w2c))
             rendered_color, rendered_depth = render_dict["color"].detach(), render_dict["depth"][0].detach()
             rendered_color = torch.clamp(rendered_color, min=0.0, max=1.0)
 

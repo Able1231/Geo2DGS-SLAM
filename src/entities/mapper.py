@@ -10,7 +10,8 @@ from src.entities.arguments import OptimizationParams
 from src.entities.datasets import TUM_RGBD, BaseDataset, ScanNet
 from src.entities.gaussian_model import GaussianModel
 from src.entities.logger import Logger
-from src.entities.losses import isotropic_loss, l1_loss, ssim, TVLoss, get_depth_ranking_loss
+from src.entities.losses import (isotropic_loss, l1_loss, ssim, TVLoss,
+                                 get_depth_ranking_loss, normal_consistency_loss)
 from src.utils.mapper_utils import (calc_psnr, compute_camera_frustum_corners,
                                     compute_frustum_point_ids,
                                     compute_new_points_ids,
@@ -33,6 +34,7 @@ class Mapper(object):
         self.config = config
         self.logger = logger
         self.dataset = dataset
+        self.opt = OptimizationParams(ArgumentParser(description="Training script parameters"))
         self.iterations = config["iterations"]
         self.new_submap_iterations = config["new_submap_iterations"]
         self.new_submap_points_num = config["new_submap_points_num"]
@@ -41,9 +43,14 @@ class Mapper(object):
         self.new_points_radius = config["new_points_radius"]
         self.alpha_thre = config["alpha_thre"]
         self.pruning_thre = config["pruning_thre"]
+        self.normal_loss_weight = float(config.get("normal_loss_weight", 0.05))
+        self.normal_alpha_threshold = float(config.get("normal_alpha_threshold", 0.5))
+        self.densify_interval = int(config.get("densify_interval", self.opt.densification_interval))
+        self.densify_from_iter = int(config.get("densify_from_iter", self.opt.densify_from_iter))
+        self.densify_until_iter = int(config.get("densify_until_iter", self.opt.densify_until_iter))
+        self.densify_max_gaussians = int(config.get("densify_max_gaussians", 1_000_000))
         self.current_view_opt_iterations = config["current_view_opt_iterations"]
         self.mapping_crop = config.get("mapping_crop", 10)
-        self.opt = OptimizationParams(ArgumentParser(description="Training script parameters"))
         self.keyframes = []
 
     def get_mapping_intrinsics(self) -> np.ndarray:
@@ -84,7 +91,8 @@ class Mapper(object):
         return seeding_mask
 
     def seed_new_gaussians(self, gt_color: np.ndarray, gt_depth: np.ndarray, intrinsics: np.ndarray,
-                           estimate_c2w: np.ndarray, seeding_mask: np.ndarray, is_new_submap: bool) -> np.ndarray:
+                           estimate_c2w: np.ndarray, seeding_mask: np.ndarray,
+                           is_new_submap: bool) -> tuple:
         """
         Seeds means for the new 3D Gaussian based on ground truth color and depth, camera intrinsics,
         estimated camera-to-world transformation, a seeding mask, and a flag indicating whether this is a new submap.
@@ -101,24 +109,26 @@ class Mapper(object):
         """
         pts = create_point_cloud(gt_color, 1.005 * gt_depth, intrinsics, estimate_c2w)
         flat_gt_depth = gt_depth.flatten()
-        non_zero_depth_mask = flat_gt_depth > 0.  # need filter if zero depth pixels in gt_depth
+        non_zero_depth_mask = flat_gt_depth > 0.
         valid_ids = np.flatnonzero(seeding_mask)
         if is_new_submap:
             if self.new_submap_points_num < 0:
                 uniform_ids = np.arange(pts.shape[0])
             else:
-                uniform_ids = np.random.choice(pts.shape[0], self.new_submap_points_num, replace=False)
-            gradient_ids = sample_pixels_based_on_gradient(gt_color, self.new_submap_gradient_points_num)
-            combined_ids = np.concatenate((uniform_ids, gradient_ids))
-            combined_ids = np.concatenate((combined_ids, valid_ids))
+                uniform_ids = np.random.choice(
+                    pts.shape[0], min(self.new_submap_points_num, pts.shape[0]), replace=False)
+            gradient_count = min(self.new_submap_gradient_points_num, pts.shape[0])
+            gradient_ids = sample_pixels_based_on_gradient(gt_color, gradient_count)
+            combined_ids = np.concatenate((uniform_ids, gradient_ids, valid_ids))
             sample_ids = np.unique(combined_ids)
         else:
             if self.new_frame_sample_size < 0 or len(valid_ids) < self.new_frame_sample_size:
                 sample_ids = valid_ids
             else:
-                sample_ids = np.random.choice(valid_ids, size=self.new_frame_sample_size, replace=False)
+                sample_ids = np.random.choice(
+                    valid_ids, size=self.new_frame_sample_size, replace=False)
         sample_ids = sample_ids[non_zero_depth_mask[sample_ids]]
-        return pts[sample_ids, :].astype(np.float32)
+        return pts[sample_ids, :].astype(np.float32), sample_ids.astype(np.int64)
 
     def optimize_submap(self, keyframes: list, gaussian_model: GaussianModel, iterations: int = 100) -> dict:
         """
@@ -139,8 +149,15 @@ class Mapper(object):
         current_frame_iters = self.current_view_opt_iterations * iterations
         distribution = compute_opt_views_distribution(len(keyframes), iterations, current_frame_iters)
         start_time = time.time()
+        with torch.no_grad():
+            xyz = gaussian_model.get_xyz().detach()
+            scene_extent = max(
+                float((xyz - xyz.mean(dim=0, keepdim=True)).norm(dim=-1).max().item()),
+                1.0,
+            ) if xyz.numel() else 1.0
         while iteration < iterations + 1:
             gaussian_model.optimizer.zero_grad(set_to_none=True)
+            gaussian_model.update_learning_rate(iteration)
             keyframe_id = np.random.choice(np.arange(len(keyframes)), p=distribution)
 
             frame_id, keyframe = keyframes[keyframe_id]
@@ -148,6 +165,9 @@ class Mapper(object):
             render_settings = keyframe["render_settings"]
 
             render_pkg = render_gaussian_model(gaussian_model, render_settings)
+            viewspace_points = render_pkg["means2D"]
+            radii = render_pkg["radii"]
+            visibility_filter = radii > 0
 
 
             render_alpha = render_pkg["alpha"]
@@ -155,25 +175,29 @@ class Mapper(object):
             gt_image = keyframe["color"]
             gt_depth = keyframe["depth"]
 
-            # render_normal = depth_to_normal(depth, torch.linalg.inv(w2c), render_settings.image_width.item(),
-            #                                 render_settings.image_height.item(), render_settings.tanfovx.item(),
-            #                                 render_settings.tanfovy.item())
-            # render_normal = render_normal.permute(2, 0, 1)
-            #render_normal = render_normal * (render_alpha).detach()
-
-            # surf_normal = depth_to_normal(gt_depth.unsqueeze(0), torch.linalg.inv(w2c),
-            #                               render_settings.image_width.item(), render_settings.image_height.item(),
-            #                               render_settings.tanfovx.item(), render_settings.tanfovy.item())
-            # surf_normal = surf_normal.permute(2, 0, 1)
-            # remember to multiply with accum_alpha since render_normal is unnormalized.
-            # surf_normal = surf_normal * (render_alpha).detach()
-            #
-            # normal_error = (1 - (render_normal * surf_normal).sum(dim=0))[None]
-            #
-            # normal_mask = surf_normal.norm(dim=0) < 0.2  # 计算范数，使其形状为 [H, W]
-            # normal_error[:, normal_mask] = 0  # 这里 normal_error 是 [1, H, W]，匹配成功
-            #
-            # normal_loss = 0.005 * (normal_error).mean()
+            # Rasterized surfel normals are camera-space; depth normals are
+            # world-space. Convert before comparing and ignore uncovered pixels.
+            normal_loss = image.new_zeros(())
+            if self.normal_loss_weight > 0.0:
+                c2w = torch.linalg.inv(w2c)
+                render_normal = torch.einsum(
+                    "ij,jhw->ihw", c2w[:3, :3], render_pkg["normal"]
+                )
+                target_normal = depth_to_normal(
+                    gt_depth.unsqueeze(0), c2w,
+                    int(render_settings.image_width),
+                    int(render_settings.image_height),
+                    render_settings.tanfovx.item(),
+                    render_settings.tanfovy.item(),
+                ).permute(2, 0, 1)
+                valid_normal = (
+                    (gt_depth > 0.01)
+                    & (depth.squeeze(0) > 0.01)
+                    & (render_alpha.squeeze(0) > self.normal_alpha_threshold)
+                )
+                normal_loss = self.normal_loss_weight * normal_consistency_loss(
+                    render_normal, target_normal, valid_normal
+                )
 
             mask = (gt_depth > 0) & (~torch.isnan(depth)).squeeze(0) 
             color_loss = (1.0 - self.opt.lambda_dssim) * l1_loss(
@@ -188,7 +212,7 @@ class Mapper(object):
             #depth_loss = l1_loss(depth, gt_depth)
 
             reg_loss = isotropic_loss(gaussian_model.get_scaling())
-            total_loss = color_loss + depth_loss + reg_loss
+            total_loss = color_loss + depth_loss + reg_loss + normal_loss
             total_loss.backward()
 
             losses_dict[frame_id] = {"color_loss": color_loss.item(),
@@ -196,16 +220,43 @@ class Mapper(object):
                                      "total_loss": total_loss.item()}
 
             with torch.no_grad():
+                if visibility_filter.any():
+                    gaussian_model.max_radii2D[visibility_filter] = torch.maximum(
+                        gaussian_model.max_radii2D[visibility_filter],
+                        radii[visibility_filter],
+                    )
+                    if viewspace_points.grad is not None:
+                        gaussian_model.add_densification_stats(
+                            viewspace_points, visibility_filter
+                        )
+
+            # Apply the optimizer update before topology changes so the current
+            # gradients update existing Gaussians; clone/split then resets the
+            # optimizer state for new points through GaussianModel's postfix.
+            if iteration < iterations:
+                gaussian_model.optimizer.step()
+            gaussian_model.optimizer.zero_grad(set_to_none=True)
+
+            with torch.no_grad():
+                if (
+                    iteration < self.densify_until_iter
+                    and iteration >= self.densify_from_iter
+                    and self.densify_interval > 0
+                    and iteration % self.densify_interval == 0
+                    and gaussian_model.get_size() < self.densify_max_gaussians
+                ):
+                    gaussian_model.densify_and_prune(
+                        self.opt.densify_grad_threshold,
+                        min_opacity=self.pruning_thre,
+                        extent=scene_extent,
+                        max_screen_size=20,
+                    )
 
                 if iteration == iterations // 2 or iteration == iterations:
                     prune_mask = (gaussian_model.get_opacity()
                                   < self.pruning_thre).squeeze()
-                    gaussian_model.prune_points(prune_mask)
-
-                # Optimizer step
-                if iteration < iterations:
-                    gaussian_model.optimizer.step()
-                gaussian_model.optimizer.zero_grad(set_to_none=True)
+                    if prune_mask.any():
+                        gaussian_model.prune_points(prune_mask)
 
             iteration += 1
         optimization_time = time.time() - start_time
@@ -214,7 +265,8 @@ class Mapper(object):
         return losses_dict
 
     def grow_submap(self, gt_depth: np.ndarray, estimate_c2w: np.ndarray, gaussian_model: GaussianModel,
-                    pts: np.ndarray, filter_cloud: bool, frame_id: int, intrinsics: np.ndarray) -> int:
+                    pts: np.ndarray, pixel_ids: np.ndarray, filter_cloud: bool,
+                    frame_id: int, intrinsics: np.ndarray) -> int:
         """
         Expands the submap by integrating new points from the current keyframe
         Args:
@@ -237,14 +289,20 @@ class Mapper(object):
         if new_pts_ids.shape[0] > 0:
             cloud_to_add = np2ptcloud(pts[new_pts_ids, :3], pts[new_pts_ids, 3:] / 255.0)
             if filter_cloud:
-                cloud_to_add, _ = cloud_to_add.remove_statistical_outlier(nb_neighbors=40, std_ratio=2.0)
-            gaussian_model.add_points(cloud_to_add, camera_id=frame_id)
-        gaussian_model._features_dc.requires_grad = False
-        gaussian_model._features_rest.requires_grad = False
+                inlier_cloud, inlier_ids = cloud_to_add.remove_statistical_outlier(
+                    nb_neighbors=40, std_ratio=2.0)
+                cloud_to_add = inlier_cloud
+                new_pts_ids = new_pts_ids[np.asarray(inlier_ids, dtype=np.int64)]
+            gaussian_model.add_points(
+                cloud_to_add, camera_id=frame_id, pixel_ids=pixel_ids[new_pts_ids])
+        # Keep SH color features trainable. Freezing them after point insertion
+        # made the photometric mapper unable to correct color/appearance errors.
         print("Gaussian model size", gaussian_model.get_size())
         return new_pts_ids.shape[0]
 
-    def map(self, frame_id: int, estimate_c2w: np.ndarray, gaussian_model: GaussianModel, is_new_submap: bool) -> dict:
+    def map(self, frame_id: int, estimate_c2w: np.ndarray, gaussian_model: GaussianModel,
+            is_new_submap: bool, droid_disparity=None, droid_image=None,
+            droid_intrinsics=None) -> dict:
         """ Calls out the mapping process described in paragraph 3.2
         The process goes as follows: seed new gaussians -> add to the submap -> optimize the submap
         Args:
@@ -261,10 +319,31 @@ class Mapper(object):
         # Crop `mapping_crop` pixels from every side of the color/depth and shift the
         # optical center accordingly so the intrinsics stay consistent with the crop.
         crop = self.mapping_crop
-        if crop > 0:
-            gt_color = gt_color[crop:-crop, crop:-crop]
-            gt_depth = gt_depth[crop:-crop, crop:-crop]
-        intrinsics = self.get_mapping_intrinsics()
+        if droid_image is not None:
+            gt_color = np.asarray(droid_image)
+            if gt_color.ndim == 3 and gt_color.shape[0] == 3:
+                gt_color = np.moveaxis(gt_color, 0, -1)
+            if gt_color.dtype != np.uint8:
+                gt_color = np.clip(gt_color, 0, 255).astype(np.uint8)
+            if droid_disparity is None or droid_intrinsics is None:
+                raise ValueError("DROID RGB mapping requires DROID disparity and intrinsics")
+            disp = torch.as_tensor(droid_disparity, dtype=torch.float32, device="cuda")
+            if disp.ndim == 2:
+                disp = disp[None, None]
+            elif disp.ndim == 3:
+                disp = disp[None]
+            disp = torch.nn.functional.interpolate(
+                disp, size=gt_color.shape[:2], mode="bilinear", align_corners=False)
+            gt_depth = torch.where(
+                disp[0, 0] > 1e-6, disp[0, 0].clamp_min(1e-6).reciprocal(),
+                torch.zeros_like(disp[0, 0]),
+            ).cpu().numpy()
+            intrinsics = np.asarray(droid_intrinsics, dtype=np.float32).reshape(3, 3)
+        else:
+            if crop > 0:
+                gt_color = gt_color[crop:-crop, crop:-crop]
+                gt_depth = gt_depth[crop:-crop, crop:-crop]
+            intrinsics = self.get_mapping_intrinsics()
         height, width = gt_color.shape[0], gt_color.shape[1]
 
         estimate_w2c = np.linalg.inv(estimate_c2w)
@@ -274,15 +353,18 @@ class Mapper(object):
             "color": color_transform(gt_color).cuda(),
             "depth": np2torch(gt_depth, device="cuda"),
             "render_settings": get_render_settings(width, height, intrinsics, estimate_w2c),
-            "w2c": torch.from_numpy(estimate_w2c).to('cuda')}
+            "w2c": torch.from_numpy(estimate_w2c).to('cuda'),
+            "intrinsics": np.asarray(intrinsics, dtype=np.float32).copy()}
 
         seeding_mask = self.compute_seeding_mask(gaussian_model, keyframe, is_new_submap)
-        pts = self.seed_new_gaussians(
+        pts, pixel_ids = self.seed_new_gaussians(
             gt_color, gt_depth, intrinsics, estimate_c2w, seeding_mask, is_new_submap)
 
         filter_cloud = isinstance(self.dataset, (TUM_RGBD, ScanNet)) and not is_new_submap
 
-        new_pts_num = self.grow_submap(gt_depth, estimate_c2w, gaussian_model, pts, filter_cloud, frame_id, intrinsics)
+        new_pts_num = self.grow_submap(
+            gt_depth, estimate_c2w, gaussian_model, pts, pixel_ids,
+            filter_cloud, frame_id, intrinsics)
 
         max_iterations = self.iterations
         if is_new_submap:

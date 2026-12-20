@@ -233,16 +233,25 @@ class DepthVideo:
     def save_video(self, path: str):
         poses = []
         timestamps = []
+        droid_disps = []
+        droid_images = []
+        droid_intrinsics = []
 
         for i in range(self.counter.value):
             pose = self.get_depth_and_pose(i, 'cpu')
             timestamp = self.tstamp[i].cpu()
             poses.append(pose)
             timestamps.append(timestamp)
+            droid_disps.append(self.disps[i].detach().cpu())
+            droid_images.append(self.images[i].detach().cpu())
+            droid_intrinsics.append((self.intrinsics[i] * 8.0).detach().cpu())
         poses = torch.stack(poses, dim=0).numpy()
 
         timestamps = torch.stack(timestamps, dim=0).numpy()
 
-        np.savez(path, poses=poses, timestamps=timestamps)
+        np.savez(path, poses=poses, timestamps=timestamps,
+                 droid_disps=torch.stack(droid_disps).numpy().astype(np.float16),
+                 droid_images=torch.stack(droid_images).numpy(),
+                 droid_intrinsics=torch.stack(droid_intrinsics).numpy())
         print(f"Saved final depth video: {path}")
 

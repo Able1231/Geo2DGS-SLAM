@@ -76,6 +76,9 @@ class GaussianModel:
         self._rotation = torch.empty(0, 4).cuda()
         self._opacity = torch.empty(0).cuda()
         self._camera_id = torch.empty(0, dtype=torch.long).cuda()
+        # Pixel in the DROID 320x240 image from which each Gaussian was seeded.
+        # A negative value marks a point without a source pixel (e.g. mesh seeds).
+        self._pixel_id = torch.empty(0, dtype=torch.long).cuda()
         self.max_radii2D = torch.empty(0)
         self.xyz_gradient_accum = torch.empty(0)
         self.denom = torch.empty(0)
@@ -95,6 +98,7 @@ class GaussianModel:
             params_dict["scaling"],
             params_dict["rotation"],
             params_dict.get("camera_id"),
+            params_dict.get("pixel_id"),
         )
 
     def build_covariance_from_scaling_rotation(center, scaling, scaling_modifier, rotation):
@@ -123,15 +127,13 @@ class GaussianModel:
             "rotation": self._rotation.clone().detach().cpu(),
             "opacity": self._opacity.clone().detach().cpu(),
             "camera_id": self._camera_id.clone().detach().cpu(),
+            "pixel_id": self._pixel_id.clone().detach().cpu(),
             "max_radii2D": self.max_radii2D.clone().detach().cpu(),
             "xyz_gradient_accum": self.xyz_gradient_accum.clone().detach().cpu(),
             "denom": self.denom.clone().detach().cpu(),
             "spatial_lr_scale": self.spatial_lr_scale,
             "optimizer": self.optimizer.state_dict(),
         }
-
-    def get_exposure(self):
-        return self._exposure
 
     def oneupSHdegree(self):
         if self.active_sh_degree < self.max_sh_degree:
@@ -168,11 +170,8 @@ class GaussianModel:
     def get_covariance(self, scaling_modifier=1):
         return self.build_covariance_from_scaling_rotation(self.get_scaling(), scaling_modifier, self._rotation)
 
-    def set_exposure(self, len_frame):
-        exposure = torch.eye(3, 4, device="cuda")[None].repeat(2000, 1, 1)
-        self._exposure = nn.Parameter(exposure.requires_grad_(True))
-
-    def add_points(self, pcd: o3d.geometry.PointCloud, global_scale_init=True, camera_id=None):
+    def add_points(self, pcd: o3d.geometry.PointCloud, global_scale_init=True,
+                   camera_id=None, pixel_ids=None):
         fused_point_cloud = torch.tensor(np.asarray(pcd.points)).float().cuda()
         fused_color = RGB2SH(torch.tensor(
             np.asarray(pcd.colors)).float().cuda())
@@ -203,6 +202,11 @@ class GaussianModel:
         new_camera_id = torch.full((fused_point_cloud.shape[0],),
                                    camera_id if camera_id is not None else -1,
                                    dtype=torch.long, device="cuda")
+        new_pixel_id = (
+            torch.as_tensor(pixel_ids, dtype=torch.long, device="cuda")
+            if pixel_ids is not None else
+            torch.full((fused_point_cloud.shape[0],), -1, dtype=torch.long, device="cuda")
+        )
         self.densification_postfix(
             new_xyz,
             new_features_dc,
@@ -211,6 +215,7 @@ class GaussianModel:
             new_scaling,
             new_rotation,
             new_camera_id,
+            new_pixel_id,
         )
 
     def training_setup(self, training_args):
@@ -230,18 +235,12 @@ class GaussianModel:
         ]
 
         self.optimizer = torch.optim.Adam(params, lr=0.0, eps=1e-15)
-        #self.exposure_optimizer = torch.optim.Adam([self._exposure])
         self.xyz_scheduler_args = get_expon_lr_func(
             lr_init=training_args.position_lr_init * self.spatial_lr_scale,
             lr_final=training_args.position_lr_final * self.spatial_lr_scale,
             lr_delay_mult=training_args.position_lr_delay_mult,
             max_steps=training_args.position_lr_max_steps,
         )
-        #self.exposure_scheduler_args = get_expon_lr_func(training_args.exposure_lr_init,
-        #                                                 training_args.exposure_lr_final,
-        #                                                 lr_delay_steps=training_args.exposure_lr_delay_steps,
-        #                                                lr_delay_mult=training_args.exposure_lr_delay_mult,
-        #                                                 max_steps=training_args.iterations)
 
     def training_setup_camera(self, cam_rot, cam_trans, cfg):
         self.xyz_gradient_accum = torch.zeros(
@@ -383,6 +382,8 @@ class GaussianModel:
     def _prune_optimizer(self, mask):
         optimizable_tensors = {}
         for group in self.optimizer.param_groups:
+            if group["name"] not in {"xyz", "f_dc", "f_rest", "opacity", "scaling", "rotation"}:
+                continue
             stored_state = self.optimizer.state.get(group["params"][0], None)
             if stored_state is not None:
                 stored_state["exp_avg"] = stored_state["exp_avg"][mask]
@@ -409,6 +410,7 @@ class GaussianModel:
         self._rotation = optimizable_tensors["rotation"]
 
         self._camera_id = self._camera_id[valid_points_mask]
+        self._pixel_id = self._pixel_id[valid_points_mask]
 
         self.xyz_gradient_accum = self.xyz_gradient_accum[valid_points_mask]
 
@@ -435,6 +437,7 @@ class GaussianModel:
         self._opacity = nn.Parameter(self._opacity[keep].detach().requires_grad_(True))
 
         self._camera_id = self._camera_id[keep]
+        self._pixel_id = self._pixel_id[keep]
         self.xyz_gradient_accum = self.xyz_gradient_accum[keep]
         self.denom = self.denom[keep]
         self.max_radii2D = self.max_radii2D[keep]
@@ -443,6 +446,10 @@ class GaussianModel:
     def cat_tensors_to_optimizer(self, tensors_dict):
         optimizable_tensors = {}
         for group in self.optimizer.param_groups:
+            # Ignore optimizer groups that do not correspond to Gaussian
+            # tensors when extending the model during densification.
+            if group["name"] not in tensors_dict:
+                continue
             assert len(group["params"]) == 1
             extension_tensor = tensors_dict[group["name"]]
             stored_state = self.optimizer.state.get(group["params"][0], None)
@@ -466,7 +473,8 @@ class GaussianModel:
         return optimizable_tensors
 
     def densification_postfix(self, new_xyz, new_features_dc, new_features_rest,
-                              new_opacities, new_scaling, new_rotation, new_camera_id=None):
+                              new_opacities, new_scaling, new_rotation,
+                              new_camera_id=None, new_pixel_id=None):
         d = {
             "xyz": new_xyz,
             "f_dc": new_features_dc,
@@ -490,6 +498,12 @@ class GaussianModel:
         else:
             new_camera_id = new_camera_id.to(self._camera_id.device)
         self._camera_id = torch.cat([self._camera_id, new_camera_id], dim=0)
+        if new_pixel_id is None:
+            new_pixel_id = torch.full((new_xyz.shape[0],), -1, dtype=torch.long,
+                                      device=self._pixel_id.device)
+        else:
+            new_pixel_id = new_pixel_id.to(self._pixel_id.device)
+        self._pixel_id = torch.cat([self._pixel_id, new_pixel_id], dim=0)
 
         self.xyz_gradient_accum = torch.zeros((self.get_xyz().shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz().shape[0], 1), device="cuda")
@@ -548,6 +562,8 @@ class GaussianModel:
         self._rotation = nn.Parameter(rots.requires_grad_(True))
         self._opacity = nn.Parameter(opacities.requires_grad_(True))
         self._camera_id = torch.zeros(fused_point_cloud.shape[0], dtype=torch.long).cuda()
+        self._pixel_id = torch.full((fused_point_cloud.shape[0],), -1,
+                                    dtype=torch.long, device="cuda")
         self.max_radii2D = torch.zeros(
             (self.get_xyz().shape[0]), device="cuda")
 
@@ -583,6 +599,7 @@ class GaussianModel:
         new_opacity = self._opacity[selected_pts_mask].repeat(N, 1)
         # Split points inherit the camera id of their parent point.
         new_camera_id = self._camera_id[selected_pts_mask].repeat(N)
+        new_pixel_id = self._pixel_id[selected_pts_mask].repeat(N)
 
 
         # Concatenate the new features to the global Gaussian parameters
@@ -594,6 +611,7 @@ class GaussianModel:
             new_scaling,
             new_rotation,
             new_camera_id,
+            new_pixel_id,
         )
 
         prune_filter = torch.cat(
@@ -624,6 +642,7 @@ class GaussianModel:
         new_rotation = self._rotation[selected_pts_mask]
         # Cloned points inherit the camera id of their parent point.
         new_camera_id = self._camera_id[selected_pts_mask]
+        new_pixel_id = self._pixel_id[selected_pts_mask]
 
 
         self.densification_postfix(
@@ -634,6 +653,7 @@ class GaussianModel:
             new_scaling,
             new_rotation,
             new_camera_id,
+            new_pixel_id,
         )
 
     def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size):

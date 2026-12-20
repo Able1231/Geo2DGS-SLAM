@@ -54,13 +54,6 @@ class Camera(nn.Module):
             torch.zeros(3, requires_grad=True, device=device)
         )
 
-        self.exposure_a = nn.Parameter(
-            torch.tensor([0.0], requires_grad=True, device=device)
-        )
-        self.exposure_b = nn.Parameter(
-            torch.tensor([0.0], requires_grad=True, device=device)
-        )
-
         self.projection_matrix = projection_matrix.to(device=device)
 
     @staticmethod
@@ -120,9 +113,6 @@ class Camera(nn.Module):
 
         self.cam_rot_delta = None
         self.cam_trans_delta = None
-
-        self.exposure_a = None
-        self.exposure_b = None
 
     @property
     def get_T(self):

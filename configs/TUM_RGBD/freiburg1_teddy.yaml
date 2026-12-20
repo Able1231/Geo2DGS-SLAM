@@ -1,6 +1,6 @@
 inherit_from: configs/TUM_RGBD/tum_rgbd.yaml
 data:
-  input_path: /home/ubuntu/xth/VGGT-SLAM-main/datasets/tum/rgbd_dataset_freiburg1_teddy/
+  input_path: /data/xth/xth/VGGT-SLAM-main/datasets/tum/rgbd_dataset_freiburg1_teddy/
   output_path: output/TUM_RGBD/rgbd_dataset_freiburg1_teddy/
   scene_name: rgbd_dataset_freiburg1_teddy
 cam:  #intrinsic is different per scene in TUM

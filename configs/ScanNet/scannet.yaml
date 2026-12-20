@@ -1,5 +1,11 @@
 project_name: "Gaussian_SLAM_scannet"
 dataset_name: "scan_net"
+global_init_mode: hybrid
+mesh_binding_voxel_size: 0.04
+mesh_binding_exclusion_radius: 0.015
+global_densify_until_iter: 5000
+global_densify_max_ratio: 1.15
+global_densify: false
 checkpoint_path: null
 use_wandb: False
 frame_limit: -1 # for debugging, set to -1 to disable
@@ -8,6 +14,7 @@ only_tracking: False
 adaptive_intri: False
 device: cuda
 mapping:
+  use_droid_depth: false
   new_submap_every_kf: 20
   new_submap_every: 50
   map_every: 1

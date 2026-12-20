@@ -29,6 +29,12 @@ def get_args():
     parser.add_argument("--track_cam_trans_lr", type=float)
     parser.add_argument('--alpha_seeding_thre', type=float)
     parser.add_argument('--map_every', type=int)
+    parser.add_argument('--ba_freq', type=int,
+                        help='run online global BA every N keyframes')
+    parser.add_argument('--frame_limit', type=int,
+                        help='process only this many frames for a smoke test')
+    parser.add_argument('--global_refine_iters', type=int,
+                        help='iterations for final merged-map Gaussian refinement')
     parser.add_argument("--map_iters", type=int)
     parser.add_argument('--new_submap_every', type=int)
     parser.add_argument('--project_name', type=str)
@@ -43,8 +49,12 @@ def get_args():
 
 
 def update_config_with_args(config, args):
+    config.setdefault("data", {})
     if args.input_path:
         config["data"]["input_path"] = args.input_path
+        config["data"].setdefault(
+            "scene_name", os.path.basename(os.path.normpath(args.input_path))
+        )
     if args.output_path:
         config["data"]["output_path"] = args.output_path
     if args.track_w_color_loss is not None:
@@ -63,6 +73,13 @@ def update_config_with_args(config, args):
         config["tracking"]["alpha_thre"] = args.track_alpha_thre
     if args.map_every:
         config["mapping"]["map_every"] = args.map_every
+    if args.ba_freq:
+        config["tracking"]["backend"]["ba_freq"] = args.ba_freq
+    if args.frame_limit is not None:
+        config["frame_limit"] = args.frame_limit
+        config.setdefault("data", {})["frame_limit"] = args.frame_limit
+    if args.global_refine_iters:
+        config["global_refine_iters"] = args.global_refine_iters
     if args.map_iters:
         config["mapping"]["iterations"] = args.map_iters
     if args.new_submap_every:
