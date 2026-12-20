@@ -87,8 +87,14 @@ class DroidFrontend:
         self.video.poses[self.t1] = self.video.poses[self.t1 - 1]
         self.video.disps[self.t1] = self.video.disps[self.t1 - 1].mean()
 
-        # update visualization
-        self.video.dirty[self.graph.ii.min():self.t1] = True
+        # Update visualization. A long sequence can temporarily leave the
+        # local factor graph empty after keyframe removal; avoid reducing an
+        # empty tensor and mark the latest active frame dirty in that case.
+        if self.graph.ii.numel() > 0:
+            dirty_start = int(self.graph.ii.min().item())
+        else:
+            dirty_start = max(0, self.t1 - 1)
+        self.video.dirty[dirty_start:self.t1] = True
         torch.cuda.empty_cache()
 
     def __initialize(self):
